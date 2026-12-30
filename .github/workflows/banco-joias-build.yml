@@ -1,0 +1,350 @@
+# Banco de Joias — build manual do cliente Windows (MU Antiga Forja)
+#
+# Baseado no job build-windows do .github/workflows/ci.yml da tag v1.51.0
+# do MuMain (Mutizens/MuMain), commit 87d5465d3fffad44f4e4448d0df014809019803d.
+#
+# Por que um arquivo próprio, em vez de rodar o CI ou o Fork CI do projeto?
+# - O CI da v1.51 tem agendamento noturno e um job Semantic Release que
+#   publica release; no fork ele vem desligado e não queremos ligar isso.
+# - O Fork CI compila com o editor ligado e não sobe artefato nenhum.
+# - Este workflow só roda quando alguém aperta "Run workflow", só compila
+#   o cliente Windows x64 Release com editor desligado e só guarda o
+#   artefato para baixar. Não publica release, não usa segredo nenhum.
+#
+# Onde colocar: branch banco-joias-base-v1.51 do fork, caminho
+# .github/workflows/banco-joias-build.yml
+# Como rodar: aba Actions > Banco de Joias Build > Run workflow >
+# branch banco-joias-base-v1.51 > Run workflow.
+# Onde baixar: na página da execução terminada, seção Artifacts,
+# artefato mu-client-windows-native-x64-release-editor-off-no-data-main.
+
+name: Banco de Joias Build
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: banco-joias-build-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # Igual ao ci.yml: mantém o git quieto no actions/checkout.
+  GIT_CONFIG_COUNT: 2
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+  GIT_CONFIG_KEY_1: advice.detachedHead
+  GIT_CONFIG_VALUE_1: 'false'
+
+jobs:
+  build-windows:
+    name: Windows Native Build (x64, Release, editor OFF)
+    runs-on: windows-2025-vs2026
+    # Igual ao ci.yml: build frio já levou 64 minutos (vcpkg 18, build 41).
+    timeout-minutes: 120
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 1500M
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup .NET 10
+        id: dotnet
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Activate Visual Studio developer environment
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $installation = & $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $installation) {
+            throw "No Visual Studio installation with the x64 C++ tools found."
+          }
+          $vcvars = Join-Path $installation "VC\Auxiliary\Build\vcvars64.bat"
+          $env:PATH = "$(Split-Path $vswhere);$env:PATH"
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          cmd /c "`"$vcvars`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$' -and $before[$Matches[1]] -ne $Matches[2]) {
+              "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "vcvars64.bat failed."
+          }
+
+      - name: Assert MSVC developer environment
+        shell: pwsh
+        run: |
+          $compiler = (Get-Command cl.exe -ErrorAction Stop).Source
+          $linker = (Get-Command link.exe -ErrorAction Stop).Source
+          $compilerIdentity = (& $compiler /? 2>&1 | Out-String)
+          $linkerIdentity = (& $linker /? 2>&1 | Out-String)
+          Write-Host "cl.exe:   $compiler"
+          Write-Host "link.exe: $linker"
+          if ($compilerIdentity -notmatch 'Microsoft \(R\) C/C\+\+ Optimizing Compiler') {
+            throw "cl.exe is not the Microsoft C/C++ compiler."
+          }
+          if ($compilerIdentity -notmatch 'for x64') {
+            throw "cl.exe does not target x64."
+          }
+          if ($linkerIdentity -notmatch 'Microsoft \(R\) Incremental Linker') {
+            throw "link.exe is not the Microsoft linker."
+          }
+          exit 0
+
+      - name: Install compiler cache
+        shell: pwsh
+        run: |
+          $version = '4.14.2'
+          $sha256 = '6993ce645e53192cec592ee23186200b574ac4c59097ecde8d9cfd681b47ae84'
+          $name = "ccache-$version-windows-x86_64"
+          $archive = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest -Uri "https://github.com/ccache/ccache/releases/download/v$version/$name.zip" -OutFile $archive `
+            -MaximumRetryCount 3 -RetryIntervalSec 10
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $sha256) {
+            throw "$name.zip does not match its SHA-256."
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+          Join-Path $env:RUNNER_TEMP $name | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Identify vcpkg toolchain
+        id: vcpkg
+        shell: pwsh
+        run: ./scripts/ci_vcpkg_cache_key.ps1
+
+      - name: Cache Windows compilation
+        id: ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-windows-x64-${{ steps.vcpkg.outputs.compiler }}-${{ github.sha }}
+          restore-keys: ccache-windows-x64-${{ steps.vcpkg.outputs.compiler }}-
+
+      - name: Restore dependencies
+        id: deps
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            out/build/windows-ci-x64-release/_deps/*-src
+            out/build/windows-ci-x64-release/_deps/*-subbuild
+            .nuget
+          key: windows-x64-release-dep-sources-${{ steps.dotnet.outputs.dotnet-version }}-${{ hashFiles('CMakeLists.txt', 'cmake/patches/**', 'cmake/ApplyGitPatch.cmake', 'cmake/UnpackArchive.cmake', 'ClientLibrary/**/*.csproj', 'ClientLibrary/**/*.props') }}
+          restore-keys: windows-x64-release-dep-sources-
+
+      - name: Restore vcpkg packages
+        id: vcpkg_cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            C:/vcpkg/installed
+            C:/vcpkg/packages
+            ~/AppData/Local/vcpkg/archives
+          key: vcpkg-windows-x64-v2-${{ steps.vcpkg.outputs.identity }}-${{ hashFiles('vcpkg.json', 'toolchain-x64.cmake', 'cmake/triplets/**') }}
+          restore-keys: vcpkg-windows-x64-v2-
+
+      # Adaptado do ci.yml: lá o CMAKE_DISABLE_PRECOMPILE_HEADERS depende do
+      # job quality (release = OFF). Aqui este build é sempre o de release,
+      # então fica OFF direto, igual ao build manual/noturno do projeto.
+      - name: Configure CMake
+        run: >
+          python scripts/ci_warnings.py run
+          cmake --preset windows-x64
+          -B out/build/windows-ci-x64-release
+          -DCMAKE_DISABLE_PRECOMPILE_HEADERS=OFF
+          -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake
+          -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=${{ github.workspace }}/toolchain-x64.cmake
+          -DVCPKG_TARGET_TRIPLET=x64-windows
+          -DVCPKG_OVERLAY_TRIPLETS=${{ github.workspace }}/cmake/triplets
+          -DVCPKG_INSTALLED_DIR=C:/vcpkg/installed
+          -DVCPKG_MANIFEST_MODE=ON
+          -DENABLE_EDITOR=OFF
+          -DMU_WARNINGS_AS_ERRORS=ON
+          -DMU_ENABLE_SHADER_COMPILATION=ON
+          -DGLSLANG_EXE=C:/vcpkg/installed/x64-windows/tools/glslang/glslangValidator.exe
+          -DSPIRV_CROSS_EXE=C:/vcpkg/installed/x64-windows/tools/spirv-cross/spirv-cross.exe
+          -DDXC_EXE=C:/vcpkg/installed/x64-windows/tools/directx-dxc/dxc.exe
+          -DMU_COPY_RUNTIME_ASSETS=OFF
+          -DBUILD_TESTING=ON
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Assert configured MSVC compiler
+        shell: pwsh
+        run: |
+          $buildDirectory = "out/build/windows-ci-x64-release"
+          $compilerStates = @(
+            Get-ChildItem `
+              -Path "$buildDirectory/CMakeFiles/*/CMakeCXXCompiler.cmake" `
+              -File
+          )
+          if ($compilerStates.Count -ne 1) {
+            throw "Expected one top-level CMakeCXXCompiler.cmake; found $($compilerStates.Count)."
+          }
+          $compilerState = $compilerStates[0]
+          $state = Get-Content -LiteralPath $compilerState.FullName -Raw
+          if ($state -notmatch 'set\(CMAKE_CXX_COMPILER_ID "MSVC"\)') {
+            throw "CMake did not configure the MSVC C++ compiler."
+          }
+          $compilerMatch = [regex]::Match(
+            $state,
+            'set\(CMAKE_CXX_COMPILER "([^"]+)"\)'
+          )
+          if (-not $compilerMatch.Success) {
+            throw "CMake did not record the C++ compiler path."
+          }
+          $configuredCompiler = [IO.Path]::GetFullPath($compilerMatch.Groups[1].Value)
+          $activeCompiler = [IO.Path]::GetFullPath(
+            (Get-Command cl.exe -ErrorAction Stop).Source
+          )
+          Write-Host "CMake compiler ID: MSVC"
+          Write-Host "CMake C++ compiler: $configuredCompiler"
+          if (-not [StringComparer]::OrdinalIgnoreCase.Equals(
+            $configuredCompiler,
+            $activeCompiler
+          )) {
+            throw "CMake selected a compiler outside the active MSVC environment."
+          }
+
+      # Adaptado do ci.yml: lá os caches só salvam em push na main, para não
+      # expulsar as entradas da main do limite de 10 GB. Neste fork, este
+      # workflow manual é o único build, então ele salva quando não houve
+      # acerto exato de cache. Sem isso, todo build seria frio.
+      - name: Save vcpkg packages
+        if: steps.vcpkg_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            C:/vcpkg/installed
+            C:/vcpkg/packages
+            ~/AppData/Local/vcpkg/archives
+          key: ${{ steps.vcpkg_cache.outputs.cache-primary-key }}
+
+      - name: Build
+        run: |
+          $started = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          "BUILD_STARTED=$started" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          ccache --zero-stats
+          python scripts/ci_warnings.py run cmake --build out/build/windows-ci-x64-release --config Release
+
+      - name: Report compiler cache
+        if: always()
+        shell: pwsh
+        run: |
+          if (Get-Command ccache -ErrorAction SilentlyContinue) {
+            $stats = ccache --show-stats | Out-String
+            Write-Host $stats
+            "### Windows compiler cache", '```text', $stats.TrimEnd(), '```' |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+
+      - name: Save dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            out/build/windows-ci-x64-release/_deps/*-src
+            out/build/windows-ci-x64-release/_deps/*-subbuild
+            .nuget
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+
+      - name: Run tests
+        run: >
+          ctest --test-dir out/build/windows-ci-x64-release --build-config Release
+          --output-on-failure
+          --no-tests=error
+          --label-exclude static
+          --parallel 4
+
+      - name: Stage MSVC redistributable runtime
+        shell: pwsh
+        run: |
+          $runtimeDirectory = "out/build/windows-ci-x64-release/src/Release"
+          if (-not (Test-Path -LiteralPath $runtimeDirectory -PathType Container)) {
+            throw "Missing native runtime directory: $runtimeDirectory"
+          }
+          if ([string]::IsNullOrWhiteSpace($env:VCToolsRedistDir)) {
+            throw "VCToolsRedistDir is missing from the active MSVC developer environment."
+          }
+          $redistArchitectureDirectory = Join-Path $env:VCToolsRedistDir "x64"
+          $crtDirectories = @(
+            Get-ChildItem -LiteralPath $redistArchitectureDirectory -Directory -Filter "Microsoft.VC*.CRT"
+          )
+          if ($crtDirectories.Count -ne 1) {
+            throw "Expected one active Microsoft.VC*.CRT directory under $redistArchitectureDirectory; found $($crtDirectories.Count)."
+          }
+          $crtDlls = @(
+            Get-ChildItem -LiteralPath $crtDirectories[0].FullName -File -Filter "*.dll" |
+              Sort-Object Name
+          )
+          if ($crtDlls.Count -eq 0) {
+            throw "Active MSVC CRT directory contains no redistributable DLLs."
+          }
+          Copy-Item -LiteralPath $crtDlls.FullName -Destination $runtimeDirectory -Force
+
+      # Validação resumida a partir do passo "Validate artifacts" do ci.yml:
+      # arquivos obrigatórios presentes, shaders presentes e nada de Data/
+      # ou fonts/ dentro do pacote (os dados customizados do MU Antiga Forja
+      # entram depois, na pasta de teste). A validação completa de imports
+      # de DLL do ci.yml ficou de fora para este arquivo continuar legível;
+      # se o primeiro build passar e o cliente não abrir, ela volta.
+      - name: Validate artifacts
+        shell: pwsh
+        run: |
+          $runtimeDirectory = "out/build/windows-ci-x64-release/src/Release"
+          $requiredFiles = @(
+            "$runtimeDirectory/Main.exe",
+            "$runtimeDirectory/MUnique.Client.Library.dll",
+            "$runtimeDirectory/config.ini.template"
+          )
+          foreach ($path in $requiredFiles) {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Missing required runtime file: $path"
+            }
+          }
+          if (-not (Test-Path -LiteralPath "$runtimeDirectory/shaders" -PathType Container)) {
+            throw "Missing required runtime directory: $runtimeDirectory/shaders"
+          }
+          foreach ($path in @("$runtimeDirectory/Data", "$runtimeDirectory/fonts")) {
+            if (Test-Path -LiteralPath $path) {
+              throw "Unexpected bundled game data: $path"
+            }
+          }
+          Write-Host "Validated native x64 runtime directory: $runtimeDirectory"
+
+      - name: Trim compiler cache
+        if: steps.ccache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $age = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$env:BUILD_STARTED + 60
+          ccache --evict-older-than "${age}s"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ccache --show-stats
+
+      - name: Save Windows compilation cache
+        if: steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+
+      # Adaptado do ci.yml: lá arquivar/subir só acontece em run de release
+      # (output do job quality). Aqui sempre acontece, porque o artefato é
+      # justamente o que a gente quer baixar para testar.
+      - name: Archive runtime
+        run: tar -czf MuMain-windows-native-x64-release-editor-off-no-data.tar.gz -C out/build/windows-ci-x64-release/src/Release .
+
+      - name: Upload runtime artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: mu-client-windows-native-x64-release-editor-off-no-data-main
+          path: MuMain-windows-native-x64-release-editor-off-no-data.tar.gz
+          if-no-files-found: error
